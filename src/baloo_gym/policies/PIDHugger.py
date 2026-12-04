@@ -76,16 +76,19 @@ class SlipCorrectionPID:
 # =============================================================================
 # Squeeze direction reference
 # =============================================================================
-# All joints follow the same [-1, +1] squeeze pattern:
-#   agonist   channel: multiply correction by -1 (decrease pressure)
-#   antagonist channel: multiply correction by +1 (increase pressure)
+# Both arms share the same joint-frame orientation in MuJoCo, so inward
+# hugging requires opposite differential pressure signs on left vs. right:
+#   Left  arm: [-1, +1]  (e.g. left_grab_j0=[0, +150], left_grab_j1=[-100, +150])
+#   Right arm: [+1, -1]  (e.g. right_grab_j0=[+150, -50], right_grab_j1=[+45, -105])
 #
 # J0: actions[1,2]   left  |  actions[7,8]   right
 # J1: actions[3,4]   left  |  actions[9,10]  right
 # J2: actions[5,6]   left  |  actions[11,12] right
 # =============================================================================
 
-SQUEEZE_DIR = np.array([-1.0, +1.0])   # same pattern for all joints, both arms
+SQUEEZE_DIR_LEFT  = np.array([-1.0, +1.0])
+SQUEEZE_DIR_RIGHT = np.array([+1.0, -1.0])
+SQUEEZE_DIR       = SQUEEZE_DIR_LEFT   # backward-compat alias
 
 CHAMBER_MAP = {
     "left_j0_agonist":    1,
@@ -382,29 +385,20 @@ class OpenLoopHuggerPolicy(BasePolicy):
                 sq_left_j0 = sq_left_j1 = sq_left_j2 = 0.0
                 sq_right_j0 = sq_right_j1 = sq_right_j2 = 0.0
 
-            # ── J0 squeeze (NEW — was open-loop only before) ──────────────
-            if sq_left_j0 > 0:
-                actions[1] = np.clip(actions[1] + sq_left_j0 * SQUEEZE_DIR[0], -150, 150)
-                actions[2] = np.clip(actions[2] + sq_left_j0 * SQUEEZE_DIR[1], -150, 150)
-            if sq_right_j0 > 0:
-                actions[7] = np.clip(actions[7] + sq_right_j0 * SQUEEZE_DIR[0], -150, 150)
-                actions[8] = np.clip(actions[8] + sq_right_j0 * SQUEEZE_DIR[1], -150, 150)
-
-            # ── J1 squeeze ────────────────────────────────────────────────
-            if sq_left_j1 > 0:
-                actions[3] = np.clip(actions[3] + sq_left_j1 * SQUEEZE_DIR[0], -150, 150)
-                actions[4] = np.clip(actions[4] + sq_left_j1 * SQUEEZE_DIR[1], -150, 150)
-            if sq_right_j1 > 0:
-                actions[9]  = np.clip(actions[9]  + sq_right_j1 * SQUEEZE_DIR[0], -150, 150)
-                actions[10] = np.clip(actions[10] + sq_right_j1 * SQUEEZE_DIR[1], -150, 150)
-
-            # ── J2 squeeze ────────────────────────────────────────────────
-            if sq_left_j2 > 0:
-                actions[5] = np.clip(actions[5] + sq_left_j2 * SQUEEZE_DIR[0], -150, 150)
-                actions[6] = np.clip(actions[6] + sq_left_j2 * SQUEEZE_DIR[1], -150, 150)
-            if sq_right_j2 > 0:
-                actions[11] = np.clip(actions[11] + sq_right_j2 * SQUEEZE_DIR[0], -150, 150)
-                actions[12] = np.clip(actions[12] + sq_right_j2 * SQUEEZE_DIR[1], -150, 150)
+            # ── Apply per-joint squeeze along each arm's inward curl direction ─
+            joint_squeezes = [
+                (1,  sq_left_j0,  SQUEEZE_DIR_LEFT),
+                (3,  sq_left_j1,  SQUEEZE_DIR_LEFT),
+                (5,  sq_left_j2,  SQUEEZE_DIR_LEFT),
+                (7,  sq_right_j0, SQUEEZE_DIR_RIGHT),
+                (9,  sq_right_j1, SQUEEZE_DIR_RIGHT),
+                (11, sq_right_j2, SQUEEZE_DIR_RIGHT),
+            ]
+            for idx, sq, squeeze_dir in joint_squeezes:
+                if sq > 0:
+                    actions[idx:idx + 2] = np.clip(
+                        actions[idx:idx + 2] + sq * squeeze_dir, -150, 150
+                    )
 
             self.prev_actions = actions.copy()
 

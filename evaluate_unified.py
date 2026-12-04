@@ -250,8 +250,13 @@ class OpenLoopAdapter(BaseControllerAdapter):
         return action
 
 
-# 6-Joint independently tuned PID parameters from EvaluatePID_1000WithHistogramsAnd6PIDControllers.py
-PER_JOINT_PID_PARAMS = {
+from baloo_mujoco_sim.controllers.PID.pid_controller_handtuned import (
+    HANDTUNED_PID_PARAMS,
+    N_OPEN_LOOP_STEPS as HANDTUNED_PID_N_STEPS,
+)
+
+# 6-Joint Optuna-tuned PID parameters from EvaluatePID_1000WithHistogramsAnd6PIDControllers.py
+OPTUNA_PID_PARAMS = {
     'left_j0': {
         'kp': 113.170, 'ki': 19.274, 'kd': 8.996,
         'threshold': 0.0607, 'correction_max': 149.3,
@@ -278,10 +283,12 @@ PER_JOINT_PID_PARAMS = {
     },
 }
 
+PER_JOINT_PID_PARAMS = HANDTUNED_PID_PARAMS
+
 
 class PIDAdapter(BaseControllerAdapter):
     """6-Joint Independent Slip-Correction PID Controller using tuned per-joint parameters and pressure caps."""
-    def __init__(self, n_steps: int = 50, per_joint_pid_params: Optional[dict] = None, pressure_caps: Optional[dict] = None):
+    def __init__(self, n_steps: int = HANDTUNED_PID_N_STEPS, per_joint_pid_params: Optional[dict] = None, pressure_caps: Optional[dict] = None):
         super().__init__("pid")
         self.n_steps = n_steps
         import copy
@@ -291,7 +298,9 @@ class PIDAdapter(BaseControllerAdapter):
             for slug, cap_val in self.pressure_caps.items():
                 if slug in self.per_joint_pid_params:
                     # In SlipCorrectionPID, extra correction is added to antagonist (base 150)
-                    self.per_joint_pid_params[slug]['correction_max'] = max(0.0, float(cap_val) - 150.0)
+                    cap_delta = max(0.0, float(cap_val) - 150.0)
+                    existing = self.per_joint_pid_params[slug].get('correction_max', cap_delta)
+                    self.per_joint_pid_params[slug]['correction_max'] = min(existing, cap_delta)
         self.policy = None
 
     def reset(self, env: BalooV9, obs: np.ndarray, initial_z: float, box_params: tuple):
@@ -805,7 +814,7 @@ def extract_rl_pressure_percentiles(out_base: Path, output_file: Optional[Path] 
     return data
 
 
-def load_pressure_limits(file_path: Optional[str] = None, base_dir: Optional[Path] = None) -> Dict[str, Any]:
+def load_pressure_limits(file_path: Optional[str] = None, base_dir: Optional[Path] = None, allow_write: bool = True) -> Dict[str, Any]:
     """Loads pressure limits from json or yaml, extracts from existing RL runs, or returns empirical defaults."""
     target_path = None
     if file_path:
@@ -826,7 +835,7 @@ def load_pressure_limits(file_path: Optional[str] = None, base_dir: Optional[Pat
             else:
                 return json.load(f)
 
-    if base_dir:
+    if allow_write and base_dir:
         cand_rl = base_dir / "rl_nopert" / "trials.csv"
         if cand_rl.exists():
             return extract_rl_pressure_percentiles(base_dir)
@@ -882,6 +891,7 @@ def evaluate_controller(
     max_steps: int = MAX_STEPS_DEFAULT,
     percentile: Optional[str] = None,
     pressure_caps: Optional[Dict[str, float]] = None,
+    no_save: bool = False,
 ) -> Dict[str, Any]:
     """Runs full batch evaluation for a specific controller under a given condition and percentile limit."""
     perturb = condition == "pert100"
@@ -897,23 +907,27 @@ def evaluate_controller(
         limit_display = "N/A"
 
     out_dir = out_base_dir / folder_name
-    out_dir.mkdir(parents=True, exist_ok=True)
+    effective_num_detail = 0 if no_save else num_detail
 
-    summary_file = out_dir / "summary.json"
-    if summary_file.exists():
-        try:
-            with open(summary_file, "r") as sf:
-                existing = json.load(sf)
-            if existing.get("num_trials", 0) >= num_trials:
-                print(f"\n  ⚡ [{folder_name.upper()}] already completed ({existing['num_trials']} trials found in {summary_file}). Skipping!")
-                return existing
-        except Exception:
-            pass
+    if not no_save:
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+        summary_file = out_dir / "summary.json"
+        if summary_file.exists():
+            try:
+                with open(summary_file, "r") as sf:
+                    existing = json.load(sf)
+                if existing.get("num_trials", 0) >= num_trials:
+                    print(f"\n  ⚡ [{folder_name.upper()}] already completed ({existing['num_trials']} trials found in {summary_file}). Skipping!")
+                    return existing
+            except Exception:
+                pass
 
     limit_hdr = f" | Limit: {limit_display}" if limit_display != "N/A" else ""
+    detail_desc = "Terminal-only (--no_save)" if no_save else f"Detail Trials (Videos/Plots): {effective_num_detail}"
     print(f"\n{'='*75}")
     print(f"  Benchmarking: {controller_name.upper()}{limit_hdr} | Condition: {cond_label}")
-    print(f"  Total Trials: {num_trials} | Detail Trials (Videos/Plots): {num_detail}")
+    print(f"  Total Trials: {num_trials} | {detail_desc}")
     print(f"{'='*75}")
 
     records = []
@@ -926,7 +940,7 @@ def evaluate_controller(
     pbar = tqdm(total=num_trials, desc=pbar_desc, unit="trial")
     for i in range(num_trials):
         box_params = lhs_samples[i % len(lhs_samples)]
-        is_detail = i < num_detail
+        is_detail = i < effective_num_detail
 
         t0 = time.time()
         res = run_single_trial(
@@ -980,9 +994,10 @@ def evaluate_controller(
 
     # Convert to array & DataFrame
     all_joint_max = np.array(all_joint_max)
-    df_trials = pd.DataFrame(records)
-    csv_path = out_dir / "trials.csv"
-    df_trials.to_csv(csv_path, index=False)
+    if not no_save:
+        df_trials = pd.DataFrame(records)
+        csv_path = out_dir / "trials.csv"
+        df_trials.to_csv(csv_path, index=False)
 
     # Compute Statistics
     n_total = len(records)
@@ -1001,15 +1016,16 @@ def evaluate_controller(
     p99_pressures = {slug: float(np.percentile(all_joint_max[:, j], 99))
                      for j, slug in enumerate(JOINT_SLUGS)}
 
-    # Plot summary histogram
-    hist_file = out_dir / f"pressure_histograms_{folder_name}.png"
-    plot_summary_histograms(
-        max_pressures=all_joint_max,
-        outcomes=outcomes,
-        controller_name=controller_name,
-        condition_name=f"{cond_label} ({limit_display})",
-        filename=hist_file,
-    )
+    if not no_save:
+        # Plot summary histogram
+        hist_file = out_dir / f"pressure_histograms_{folder_name}.png"
+        plot_summary_histograms(
+            max_pressures=all_joint_max,
+            outcomes=outcomes,
+            controller_name=controller_name,
+            condition_name=f"{cond_label} ({limit_display})",
+            filename=hist_file,
+        )
 
     summary_data = {
         "controller": controller_name,
@@ -1028,8 +1044,9 @@ def evaluate_controller(
         "p99_pressures_kpa": p99_pressures,
     }
 
-    with open(out_dir / "summary.json", "w") as f:
-        json.dump(summary_data, f, indent=2)
+    if not no_save:
+        with open(out_dir / "summary.json", "w") as f:
+            json.dump(summary_data, f, indent=2)
 
     # Print summary
     print(f"\n{'='*55}")
@@ -1051,20 +1068,27 @@ def evaluate_controller(
 # ---------------------------------------------------------------------------
 # Cross-Controller Comparison Table & Aggregator
 # ---------------------------------------------------------------------------
-def generate_comparison_report(out_dir: Path):
+def generate_comparison_report(
+    out_dir: Path,
+    summaries: Optional[List[Dict[str, Any]]] = None,
+    save: bool = True,
+):
     """
-    Compiles all evaluated controllers into publication-ready CSV and Markdown tables.
-    Always scans out_dir for all summary.json files so that no controller is ever overwritten or lost.
+    Compiles evaluated controllers into a comparison table and prints it.
+    Scans out_dir for summary.json files unless an in-memory summaries list is provided.
     """
-    all_summaries = []
-    for p in sorted(out_dir.glob("*/summary.json")):
-        try:
-            with open(p, "r") as sf:
-                s = json.load(sf)
-            if "controller" in s and "condition" in s:
-                all_summaries.append(s)
-        except Exception:
-            pass
+    if summaries is not None:
+        all_summaries = list(summaries)
+    else:
+        all_summaries = []
+        for p in sorted(out_dir.glob("*/summary.json")):
+            try:
+                with open(p, "r") as sf:
+                    s = json.load(sf)
+                if "controller" in s and "condition" in s:
+                    all_summaries.append(s)
+            except Exception:
+                pass
 
     if not all_summaries:
         return
@@ -1104,22 +1128,25 @@ def generate_comparison_report(out_dir: Path):
         table_rows.append(row)
 
     df_comp = pd.DataFrame(table_rows)
-    csv_file = out_dir / "unified_comparison.csv"
-    df_comp.to_csv(csv_file, index=False)
-
     md_table = df_comp.to_markdown(index=False)
-    md_file = out_dir / "unified_comparison.md"
-    with open(md_file, "w") as f:
-        f.write("# Baloo Controllers Unified Benchmark Report\n\n")
-        f.write(f"Generated at: {time.strftime('%Y-%m-%d %H:%M:%S')}\n\n")
-        f.write(md_table + "\n")
 
     print("\n" + "="*85)
     print("🏆 UNIFIED CONTROLLER BENCHMARK COMPARISON TABLE")
     print("="*85)
     print(md_table)
     print("="*85)
-    print(f"Report saved to: {md_file} & {csv_file}\n")
+
+    if save:
+        csv_file = out_dir / "unified_comparison.csv"
+        df_comp.to_csv(csv_file, index=False)
+        md_file = out_dir / "unified_comparison.md"
+        with open(md_file, "w") as f:
+            f.write("# Baloo Controllers Unified Benchmark Report\n\n")
+            f.write(f"Generated at: {time.strftime('%Y-%m-%d %H:%M:%S')}\n\n")
+            f.write(md_table + "\n")
+        print(f"Report saved to: {md_file} & {csv_file}\n")
+    else:
+        print("(Terminal-only mode: no files saved)\n")
 
 
 # ---------------------------------------------------------------------------
@@ -1207,6 +1234,19 @@ def main():
         help="Path to custom JSON or YAML file containing pressure percentile limits"
     )
     parser.add_argument(
+        "--pid_source",
+        type=str,
+        default="handtuned",
+        choices=["handtuned", "optuna"],
+        help="PID parameter source: 'handtuned' (pid_controller_handtuned.py) or 'optuna'"
+    )
+    parser.add_argument(
+        "--no_save",
+        action="store_true",
+        default=False,
+        help="Print results to terminal only; skip cached summary checks and do not write files, plots, or videos"
+    )
+    parser.add_argument(
         "--merge",
         action="store_true",
         default=False,
@@ -1222,7 +1262,8 @@ def main():
     args = parser.parse_args()
 
     out_base = Path(args.output_dir)
-    out_base.mkdir(parents=True, exist_ok=True)
+    if not args.no_save:
+        out_base.mkdir(parents=True, exist_ok=True)
 
     # If --merge is requested, aggregate existing results immediately and print full table
     if args.merge:
@@ -1269,7 +1310,7 @@ def main():
         import subprocess
 
         limits_file = Path(args.pressure_limits_file) if args.pressure_limits_file else (out_base / "pressure_limits.json")
-        if not limits_file.exists():
+        if not args.no_save and not limits_file.exists():
             load_pressure_limits(str(limits_file) if args.pressure_limits_file else None, out_base)
 
         for task in tasks:
@@ -1279,7 +1320,7 @@ def main():
             folder_name = f"{ctrl}_{cond}" if p is None else f"{ctrl}_{p}_{cond}"
             target_summary = out_base / folder_name / "summary.json"
 
-            if target_summary.exists():
+            if not args.no_save and target_summary.exists():
                 try:
                     with open(target_summary, "r") as sf:
                         ex = json.load(sf)
@@ -1303,9 +1344,13 @@ def main():
                 "--mppi_workers", str(args.mppi_workers),
                 "--mppi_samples", str(args.mppi_samples),
                 "--mppi_horizon", str(args.mppi_horizon),
-                "--pressure_limits_file", str(limits_file),
+                "--pid_source", str(args.pid_source),
                 "--subtask",
             ]
+            if args.pressure_limits_file or not args.no_save:
+                cmd.extend(["--pressure_limits_file", str(limits_file)])
+            if args.no_save:
+                cmd.append("--no_save")
             if p is not None:
                 cmd.extend(["--percentile", p])
 
@@ -1315,22 +1360,28 @@ def main():
             if ret.returncode != 0:
                 print(f"⚠️ Process for {ctrl.upper()}{limit_str} [{cond}] returned code {ret.returncode}")
 
-            # If RL just completed, immediately extract/update pressure_limits.json and .yaml
-            if ctrl == "rl":
-                extract_rl_pressure_percentiles(out_base, limits_file)
+            if not args.no_save:
+                # If RL just completed, immediately extract/update pressure_limits.json and .yaml
+                if ctrl == "rl":
+                    extract_rl_pressure_percentiles(out_base, limits_file)
 
-            # Incrementally update comparison table and print cumulative stats
-            generate_comparison_report(out_base)
+                # Incrementally update comparison table and print cumulative stats
+                generate_comparison_report(out_base)
 
         print("\n" + "="*85)
         print("🎉 ALL REQUESTED BENCHMARKS COMPLETED SUCCESSFULLY")
         print("="*85)
-        generate_comparison_report(out_base)
+        if not args.no_save:
+            generate_comparison_report(out_base)
         return
 
     # 4. Single-task execution (isolated child process or direct single run)
     limits_file = Path(args.pressure_limits_file) if args.pressure_limits_file else (out_base / "pressure_limits.json")
-    limits_data = load_pressure_limits(str(limits_file) if args.pressure_limits_file else None, out_base)
+    limits_data = load_pressure_limits(
+        str(limits_file) if args.pressure_limits_file else None,
+        out_base,
+        allow_write=not args.no_save,
+    )
 
     target_ctrl = controllers_to_run[0]
     target_cond = conditions[0]
@@ -1345,7 +1396,17 @@ def main():
             sys.exit(1)
         adapter = RLAdapter(args.rl_model_path)
     elif target_ctrl == "pid":
-        adapter = PIDAdapter(n_steps=50, pressure_caps=caps)
+        if args.pid_source == "handtuned":
+            pid_params = HANDTUNED_PID_PARAMS
+            pid_n_steps = HANDTUNED_PID_N_STEPS
+        else:
+            pid_params = OPTUNA_PID_PARAMS
+            pid_n_steps = 50
+        print(f"[PID] Using '{args.pid_source}' gains (N={pid_n_steps}):")
+        for j_name in JOINT_SLUGS:
+            gp = pid_params[j_name]
+            print(f"  {j_name:8s} -> kp={gp['kp']}, ki={gp['ki']}, kd={gp['kd']}, thr={gp['threshold']}, cmax={gp['correction_max']}")
+        adapter = PIDAdapter(n_steps=pid_n_steps, per_joint_pid_params=pid_params, pressure_caps=caps)
     elif target_ctrl == "mppi":
         adapter = MPPIAdapter(
             n_samples=args.mppi_samples,
@@ -1365,13 +1426,17 @@ def main():
         max_steps=args.max_steps,
         percentile=target_p,
         pressure_caps=caps,
+        no_save=args.no_save,
     )
 
-    if target_ctrl == "rl":
-        extract_rl_pressure_percentiles(out_base, limits_file)
+    if not args.no_save:
+        if target_ctrl == "rl":
+            extract_rl_pressure_percentiles(out_base, limits_file)
 
-    if not args.subtask:
-        generate_comparison_report(out_base)
+        if not args.subtask:
+            generate_comparison_report(out_base)
+    elif not args.subtask:
+        generate_comparison_report(out_base, summaries=[summary], save=False)
 
 
 if __name__ == "__main__":
