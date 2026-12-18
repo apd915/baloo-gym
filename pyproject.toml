@@ -32,6 +32,9 @@ dependencies = [
     "statsmodels>=0.14.1",
 ]
 
+[tool.uv]
+package = true
+
 [tool.uv.sources]
 baloo-mujoco-sim = { path = "../baloo-mujoco-sim", editable = true }
 domain-randomization = { path = "src/baloo_gym/domain_randomization", editable = true }
