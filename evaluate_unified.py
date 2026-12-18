@@ -54,8 +54,8 @@ import mujoco
 # ---------------------------------------------------------------------------
 # Workspace Paths & Plugin Setup
 # ---------------------------------------------------------------------------
-WS_ROOT = Path("/home/radlab/baloo-ws")
-GYM_DIR = WS_ROOT / "baloo-gym"
+GYM_DIR = Path(__file__).resolve().parent
+WS_ROOT = GYM_DIR.parent
 SIM_DIR = WS_ROOT / "baloo-mujoco-sim"
 
 # Add package paths
@@ -254,6 +254,18 @@ from baloo_mujoco_sim.controllers.PID.pid_controller_handtuned import (
     HANDTUNED_PID_PARAMS,
     N_OPEN_LOOP_STEPS as HANDTUNED_PID_N_STEPS,
 )
+from baloo_mujoco_sim.controllers.mpc.mpc_controller_handtuned import (
+    N_SAMPLES as HANDTUNED_MPPI_SAMPLES,
+    HORIZON as HANDTUNED_MPPI_HORIZON,
+    SIGMA as HANDTUNED_MPPI_SIGMA,
+    LAMBDA_TEMP as HANDTUNED_MPPI_LAMBDA,
+    N_OPEN_LOOP as HANDTUNED_MPPI_N_OPEN_LOOP,
+    W_GUIDE as HANDTUNED_MPPI_W_GUIDE,
+    W_HEIGHT as HANDTUNED_MPPI_W_HEIGHT,
+    R_LIFT as HANDTUNED_MPPI_R_LIFT,
+    R_TIP as HANDTUNED_MPPI_R_TIP,
+    N_WORKERS as HANDTUNED_MPPI_WORKERS,
+)
 
 # 6-Joint Optuna-tuned PID parameters from EvaluatePID_1000WithHistogramsAnd6PIDControllers.py
 OPTUNA_PID_PARAMS = {
@@ -354,7 +366,7 @@ def _mppi_worker_init(xml_path: str, object_size: tuple, object_mass: float):
 
 def _mppi_rollout_worker(args):
     global _worker_model
-    data_state, action_seq, nominal_seq, initial_z, w_guide, w_height, caps = args
+    data_state, action_seq, nominal_seq, initial_z, w_guide, w_height, r_tip, r_lift, caps = args
     data = mujoco.MjData(_worker_model)
     mujoco.mj_setState(_worker_model, data, data_state, mujoco.mjtState.mjSTATE_FULLPHYSICS)
 
@@ -363,7 +375,7 @@ def _mppi_rollout_worker(args):
         # Apply action with caps enforced
         a = cap_action(action_seq[t], caps)
         pressure_deltas = a[1:] * 150.0
-        set_elevator_cmd(_worker_model, data, (a[0] + 1) / 2 * (-900.0))
+        set_elevator_cmd(_worker_model, data, (a[0] + 1) * 450.0 - 900.0)
         for side_idx, side in enumerate(['left', 'right']):
             for j in range(3):
                 idx = side_idx * 6 + j * 2
@@ -389,25 +401,31 @@ def _mppi_rollout_worker(args):
 
     r = w_height * (box_z - initial_z)
     if tipped:
-        r += 0.0  # R_TIP
+        r += r_tip
     if lifted:
-        r += 0.0  # R_LIFT
+        r += r_lift
     total_cost -= r
     return total_cost
 
 
 class MPPIAdapter(BaseControllerAdapter):
     """Model Predictive Path Integral (MPPI) Controller with Parallel Rollouts and Pressure Caps."""
-    def __init__(self, n_samples: int = 32, horizon: int = 8, sigma: float = 0.15,
-                 w_guide: float = 0.10, lambda_temp: float = 1.0, n_workers: int = 16,
+    def __init__(self, n_samples: int = HANDTUNED_MPPI_SAMPLES, horizon: int = HANDTUNED_MPPI_HORIZON,
+                 sigma: float = HANDTUNED_MPPI_SIGMA, w_guide: float = HANDTUNED_MPPI_W_GUIDE,
+                 w_height: float = HANDTUNED_MPPI_W_HEIGHT, r_tip: float = HANDTUNED_MPPI_R_TIP,
+                 r_lift: float = HANDTUNED_MPPI_R_LIFT, lambda_temp: float = HANDTUNED_MPPI_LAMBDA,
+                 n_open_loop: int = HANDTUNED_MPPI_N_OPEN_LOOP, n_workers: int = HANDTUNED_MPPI_WORKERS,
                  pressure_caps: Optional[dict] = None):
         super().__init__("mppi")
         self.n_samples = n_samples
         self.horizon = horizon
         self.sigma = sigma
         self.w_guide = w_guide
-        self.w_height = 0.0
+        self.w_height = w_height
+        self.r_tip = r_tip
+        self.r_lift = r_lift
         self.lambda_temp = lambda_temp
+        self.n_open_loop = n_open_loop
         self.n_workers = n_workers
         self.pressure_caps = pressure_caps
         self.xml_path = str(baloo_mujoco_sim.XML_PATH)
@@ -426,7 +444,7 @@ class MPPIAdapter(BaseControllerAdapter):
             object_mass=object_mass, object_xpos=object_xpos, object_zrotation=object_zrot
         )
         nom_obs, _ = nom_env.reset()
-        policy = BaseOpenLoopPolicy(N=50)
+        policy = BaseOpenLoopPolicy(N=self.n_open_loop)
         actions = []
         for _ in range(max_steps):
             a, _ = policy.predict(nom_obs)
@@ -439,7 +457,7 @@ class MPPIAdapter(BaseControllerAdapter):
         self.cleanup()
         x, y, z, m, xp, r = box_params
         self.initial_z = initial_z
-        self.ol_policy = BaseOpenLoopPolicy(N=50)
+        self.ol_policy = BaseOpenLoopPolicy(N=self.n_open_loop)
         self.nominal_actions = self._compute_nominal_actions((x, y, z), m, xp, r, MAX_STEPS_DEFAULT)
 
         from multiprocessing import Pool
@@ -469,7 +487,8 @@ class MPPIAdapter(BaseControllerAdapter):
         candidates = nom_window[None] + perturbations
 
         args = [
-            (data_state, candidates[i], nom_window, self.initial_z, self.w_guide, self.w_height, self.pressure_caps)
+            (data_state, candidates[i], nom_window, self.initial_z,
+             self.w_guide, self.w_height, self.r_tip, self.r_lift, self.pressure_caps)
             for i in range(self.n_samples)
         ]
         costs = np.array(self.pool.map(_mppi_rollout_worker, args))
@@ -1196,29 +1215,40 @@ def main():
         default="./evaluation_results/unified",
         help="Root output directory for results"
     )
+    _bundled_rl = WS_ROOT / "checkpoints" / "lucky-silence-739" / "model.zip"
+    _default_rl = _bundled_rl if _bundled_rl.exists() else (
+        GYM_DIR / "new_experiments/lucky-silence-739-k1b5sgl8/recent_model/model.zip"
+    )
     parser.add_argument(
         "--rl_model_path",
         type=str,
-        default=str(GYM_DIR / "new_experiments/lucky-silence-739-k1b5sgl8/recent_model/model.zip"),
+        default=str(_default_rl),
         help="Path to trained RL model (.zip)"
     )
     parser.add_argument(
         "--mppi_workers",
         type=int,
-        default=16,
-        help="Worker count for MPPI parallel rollouts (default: 16)"
+        default=None,
+        help="Worker count for MPPI parallel rollouts (defaults to source config)"
     )
     parser.add_argument(
         "--mppi_samples",
         type=int,
-        default=32,
-        help="Sample count per MPPI step (default: 32)"
+        default=None,
+        help="Sample count per MPPI step (defaults to source config)"
     )
     parser.add_argument(
         "--mppi_horizon",
         type=int,
-        default=8,
-        help="Horizon depth for MPPI (default: 8)"
+        default=None,
+        help="Horizon depth for MPPI (defaults to source config)"
+    )
+    parser.add_argument(
+        "--mppi_source",
+        type=str,
+        default="handtuned",
+        choices=["handtuned", "curtis"],
+        help="MPPI hyperparameter source: 'handtuned' (mpc_controller_handtuned.py) or 'curtis'"
     )
     parser.add_argument(
         "--percentile",
@@ -1341,12 +1371,16 @@ def main():
                 "--lhs_file", str(args.lhs_file),
                 "--output_dir", str(args.output_dir),
                 "--rl_model_path", str(args.rl_model_path),
-                "--mppi_workers", str(args.mppi_workers),
-                "--mppi_samples", str(args.mppi_samples),
-                "--mppi_horizon", str(args.mppi_horizon),
                 "--pid_source", str(args.pid_source),
+                "--mppi_source", str(args.mppi_source),
                 "--subtask",
             ]
+            if args.mppi_workers is not None:
+                cmd.extend(["--mppi_workers", str(args.mppi_workers)])
+            if args.mppi_samples is not None:
+                cmd.extend(["--mppi_samples", str(args.mppi_samples)])
+            if args.mppi_horizon is not None:
+                cmd.extend(["--mppi_horizon", str(args.mppi_horizon)])
             if args.pressure_limits_file or not args.no_save:
                 cmd.extend(["--pressure_limits_file", str(limits_file)])
             if args.no_save:
@@ -1408,12 +1442,49 @@ def main():
             print(f"  {j_name:8s} -> kp={gp['kp']}, ki={gp['ki']}, kd={gp['kd']}, thr={gp['threshold']}, cmax={gp['correction_max']}")
         adapter = PIDAdapter(n_steps=pid_n_steps, per_joint_pid_params=pid_params, pressure_caps=caps)
     elif target_ctrl == "mppi":
-        adapter = MPPIAdapter(
-            n_samples=args.mppi_samples,
-            horizon=args.mppi_horizon,
-            n_workers=args.mppi_workers,
-            pressure_caps=caps,
+        if args.mppi_source == "handtuned":
+            mppi_cfg = {
+                "n_samples": HANDTUNED_MPPI_SAMPLES,
+                "horizon": HANDTUNED_MPPI_HORIZON,
+                "sigma": HANDTUNED_MPPI_SIGMA,
+                "w_guide": HANDTUNED_MPPI_W_GUIDE,
+                "w_height": HANDTUNED_MPPI_W_HEIGHT,
+                "r_tip": HANDTUNED_MPPI_R_TIP,
+                "r_lift": HANDTUNED_MPPI_R_LIFT,
+                "lambda_temp": HANDTUNED_MPPI_LAMBDA,
+                "n_open_loop": HANDTUNED_MPPI_N_OPEN_LOOP,
+                "n_workers": HANDTUNED_MPPI_WORKERS,
+            }
+        else:
+            mppi_cfg = {
+                "n_samples": 32,
+                "horizon": 8,
+                "sigma": 0.15,
+                "w_guide": 0.10,
+                "w_height": 0.0,
+                "r_tip": 0.0,
+                "r_lift": 0.0,
+                "lambda_temp": 1.0,
+                "n_open_loop": 50,
+                "n_workers": 16,
+            }
+        if args.mppi_samples is not None:
+            mppi_cfg["n_samples"] = args.mppi_samples
+        if args.mppi_horizon is not None:
+            mppi_cfg["horizon"] = args.mppi_horizon
+        if args.mppi_workers is not None:
+            mppi_cfg["n_workers"] = args.mppi_workers
+
+        print(f"[MPPI] Using '{args.mppi_source}' hyperparameters:")
+        print(
+            f"  K={mppi_cfg['n_samples']}, H={mppi_cfg['horizon']}, workers={mppi_cfg['n_workers']}, "
+            f"sigma={mppi_cfg['sigma']}, lambda={mppi_cfg['lambda_temp']}, N={mppi_cfg['n_open_loop']}"
         )
+        print(
+            f"  w_guide={mppi_cfg['w_guide']}, w_height={mppi_cfg['w_height']}, "
+            f"r_lift={mppi_cfg['r_lift']}, r_tip={mppi_cfg['r_tip']}"
+        )
+        adapter = MPPIAdapter(**mppi_cfg, pressure_caps=caps)
 
     summary = evaluate_controller(
         controller_name=target_ctrl,
